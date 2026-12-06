@@ -204,6 +204,13 @@ fn main() -> eframe::Result {
     let persistence_path = craft_nightly::current_root().map(|root| root.join("app.ron"));
     let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        // egui-wgpu only draws indexed triangles (no indirect draws or dispatches), so wgpu's
+        // indirect-call validation compute shaders are unused. On older macOS Intel GPUs those
+        // shaders fail Metal compilation with `Compiler encountered an internal error` at device
+        // creation and lose the device before the window opens (#2752). Drop the flag from the
+        // default set, then apply `WGPU_*` environment overrides so
+        // `WGPU_VALIDATION_INDIRECT_CALL=1` still turns it back on.
+        setup.instance_descriptor.flags = instance_flags(eframe::wgpu::InstanceFlags::from_build_config()).with_env();
         // egui-wgpu asks every GPU for textures of 8192 px at most, and the window's surface can't
         // be larger, so on a display wider than that (5120 points at 2x) the app aborted before
         // its window showed (#1639). Ask for what the GPU supports; never less than before.
@@ -303,6 +310,14 @@ fn main() -> eframe::Result {
         }
     }
     run
+}
+
+/// The wgpu instance flags before `WGPU_*` environment overrides. Drops
+/// `VALIDATION_INDIRECT_CALL` because egui-wgpu never issues indirect draws or dispatches, while
+/// compiling wgpu's indirect-validation compute pipelines fails on older Intel Metal compilers
+/// and loses the device before the window opens (#2752).
+fn instance_flags(base: eframe::wgpu::InstanceFlags) -> eframe::wgpu::InstanceFlags {
+    base.difference(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL)
 }
 
 /// The DX12 shader compiler. wgpu's own choice (`Auto`) takes a `dxcompiler.dll` it finds on the
@@ -605,6 +620,20 @@ mod graphics_tests {
     fn dx12_draws_with_the_compiler_windows_ships_unless_asked_otherwise() {
         assert!(matches!(dx12_compiler(None), Dx12Compiler::Fxc));
         assert!(matches!(dx12_compiler(Some(Dx12Compiler::StaticDxc)), Dx12Compiler::StaticDxc));
+    }
+
+    /// #2752: egui-wgpu issues no indirect draws or dispatches, so indirect-call validation is
+    /// dropped from the default instance flags while preserving other flags (like `VALIDATION`
+    /// and `DEBUG`).
+    #[test]
+    fn default_instance_flags_drop_indirect_call_validation_and_keep_other_flags() {
+        use eframe::wgpu::InstanceFlags;
+        let flags = instance_flags(InstanceFlags::from_build_config());
+        assert!(!flags.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
+        let debug = instance_flags(InstanceFlags::VALIDATION | InstanceFlags::DEBUG | InstanceFlags::VALIDATION_INDIRECT_CALL);
+        assert!(debug.contains(InstanceFlags::VALIDATION));
+        assert!(debug.contains(InstanceFlags::DEBUG));
+        assert!(!debug.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
     }
 
     #[cfg(windows)]
