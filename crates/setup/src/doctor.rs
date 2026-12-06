@@ -80,6 +80,19 @@ fn distinct_programs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// Warn when running inside a Flatpak sandbox, where host compilers, toolchains and system files
+/// are restricted (#2783).
+fn flatpak_check(in_flatpak: bool) -> Option<Check> {
+    in_flatpak.then(|| {
+        Check::new(
+            "sandbox:flatpak",
+            CheckStatus::Warn,
+            "This is a Flatpak installation: its sandbox restricts access to compilers, toolchains (such as Rust/cargo and C compilers) and system files.",
+        )
+        .fix("For full access to compilers, toolchains and system files, use the AppImage, .deb, .rpm or tarball install instead.")
+    })
+}
+
 /// Runs the read-only checks: the CLI binary, each selected app's registration and skills, and,
 /// when asked, the engines and an MCP self-test.
 pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
@@ -101,6 +114,9 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
             Check::new("binary:duplicates", CheckStatus::Warn, format!("Several copies are on PATH: {}", list.join(", ")))
                 .fix("Remove the copies you don't use so every app runs the same version."),
         );
+    }
+    if let Some(check) = flatpak_check(craft_anything_platform::in_flatpak()) {
+        checks.push(check);
     }
 
     // Registrations.
@@ -489,6 +505,17 @@ JAVA_HOME_OVERRIDE={}
         let check = ghidra_java(&engine_checks(&s, None)).cloned().unwrap();
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.message.contains(&set.display().to_string()), "{}", check.message);
+    }
+
+    #[test]
+    fn doctor_warns_inside_flatpak_sandbox() {
+        assert!(flatpak_check(false).is_none());
+        let check = flatpak_check(true).expect("flatpak warning check");
+        assert_eq!(check.name, "sandbox:flatpak");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.message.contains("Flatpak"), "{}", check.message);
+        let fix = check.remediation.as_deref().unwrap_or_default();
+        assert!(fix.contains(".deb") && fix.contains("AppImage"), "{fix}");
     }
 }
 

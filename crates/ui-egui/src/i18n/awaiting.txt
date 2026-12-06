@@ -149,3 +149,4 @@ Ghidra {version}: {path}, from {source}.
 Some searches didn't finish, so something may be missing: {searches}.
 coding agents other than OpenCode
 the server at {address}
+This is a Flatpak install: its sandbox restricts access to compilers, toolchains and system files. For full access, use the AppImage, .deb, .rpm or tarball version.

@@ -720,6 +720,8 @@ pub struct CraftApp {
     applied_theme: Option<ThemeKind>,
     /// The system's light or dark appearance, read each frame: the System theme follows it.
     system_theme: Option<egui::Theme>,
+    /// Show the Flatpak sandbox notice at the top of the window until dismissed (#2783).
+    pub flatpak_notice: bool,
     started: bool,
 }
 
@@ -845,6 +847,7 @@ impl CraftApp {
             last_view: None,
             applied_theme: None,
             system_theme: None,
+            flatpak_notice: craft_anything_platform::in_flatpak(),
             started: false,
         };
         // A config.toml that couldn't be read or set aside is said here, where the person is
@@ -1432,6 +1435,28 @@ impl CraftApp {
                 }
                 if widgets::secondary(ui, None, "Dismiss").clicked() {
                     sync::dismiss(&problem.summary);
+                }
+            });
+        });
+    }
+
+    /// Tells people running the Flatpak package about sandbox limits, with a Dismiss button (#2783).
+    fn flatpak_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !self.flatpak_notice {
+            return;
+        }
+        let t = theme::Tokens::get(ctx);
+        egui::Panel::top("flatpak-banner").frame(egui::Frame::new().fill(t.card).inner_margin(theme::pad::BAR)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                icons::show(ui, "triangle-alert", crate::theme::icon::MD, t.warning);
+                ui.label(
+                    egui::RichText::new(i18n::tr(
+                        "This is a Flatpak install: its sandbox restricts access to compilers, toolchains and system files. For full access, use the AppImage, .deb, .rpm or tarball version.",
+                    ))
+                    .color(t.text),
+                );
+                if widgets::secondary(ui, None, "Dismiss").clicked() {
+                    self.flatpak_notice = false;
                 }
             });
         });
@@ -2519,6 +2544,7 @@ impl CraftApp {
         // The title bar is on every screen: it is how the window moves, resizes and closes.
         titlebar::bar(self, ui);
         self.stuck_banner(ui, &ctx);
+        self.flatpak_banner(ui, &ctx);
         if !self.settings.first_run_done {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(t.canvas)).show(ui, |ui| guard_ui(ui, "first run", |ui| first_run::show(self, ui)));
             // An AI added from the first run reports a failure here (a wrong address or key).
@@ -3663,5 +3689,39 @@ mod backend_snapshot_tests {
             app2.state.chat.iter().any(|item| matches!(item, ChatItem::User(t) if t == "First workbench")),
             "switching conversation mode must not clear existing chat history"
         );
+    }
+}
+
+#[cfg(test)]
+mod flatpak_banner_tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn flatpak_banner_shows_notice_and_dismisses() {
+        const NOTICE: &str = "This is a Flatpak install: its sandbox restricts access to compilers, toolchains and system files. For full access, use the AppImage, .deb, .rpm or tarball version.";
+
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+            CraftApp::setup_context(&cc.egui_ctx);
+            let mut app = demo::app(demo::engine(Mode::Beginner, true));
+            app.flatpak_notice = false;
+            app
+        });
+        h.run_steps(2);
+        assert!(h.query_by_label(NOTICE).is_none(), "no Flatpak notice when not running in a Flatpak");
+
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+            CraftApp::setup_context(&cc.egui_ctx);
+            let mut app = demo::app(demo::engine(Mode::Beginner, true));
+            app.flatpak_notice = true;
+            app
+        });
+        h.run_steps(4);
+        h.get_by_label(NOTICE);
+        h.get_by_label("Dismiss").click();
+        h.run_steps(4);
+        assert!(h.query_by_label(NOTICE).is_none(), "Dismiss should hide the Flatpak notice");
+        assert!(h.query_by_label("Dismiss").is_none());
     }
 }

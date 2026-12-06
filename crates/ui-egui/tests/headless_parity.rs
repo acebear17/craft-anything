@@ -202,6 +202,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),
     ("stuck_banner", "draws what the lock watchdog found; `sync::problems` and its log are the headless side"),
+    ("flatpak_banner", "draws the Flatpak sandbox notice; `setup_doctor` reports the same `sandbox:flatpak` check headlessly"),
     ("act", "runs a button's tool on a worker (play, preview, open folder)"),
     ("waiting_question", "finds the question an answer is for"),
     ("acted", "shows a button tool's result (toast, open the preview)"),
