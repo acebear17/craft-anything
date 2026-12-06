@@ -512,7 +512,7 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
                 "id": format!("{b:?}").to_lowercase(),
                 "name": b.name(),
                 "ready": inv.ready(b),
-                "found": inv.best(b).map(|i| json!({"version": i.version, "program": i.program.display().to_string()})),
+                "found": inv.best(b).map(|i| json!({"name": i.name(), "version": i.version, "program": i.program.display().to_string()})),
                 "needs": b.needs(),
             })
         })

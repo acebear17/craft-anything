@@ -522,6 +522,24 @@ pub struct Installed {
     pub program: PathBuf,
 }
 
+impl Installed {
+    /// The installed editor's actual name (e.g. `"Tuanjie Editor"` for Tuanjie, else [`Builder::name`]).
+    pub fn name(&self) -> &'static str {
+        if self.builder == Builder::Unity && is_tuanjie(&self.program) { "Tuanjie Editor" } else { self.builder.name() }
+    }
+
+    /// Name and version as shown to people (e.g. `"Unity 6000.0.23f1"`, `"Tuanjie Editor 2022.3.62t18"`).
+    pub fn label(&self) -> String {
+        if self.version.is_empty() { self.name().to_string() } else { format!("{} {}", self.name(), self.version) }
+    }
+}
+
+fn is_tuanjie(program: &Path) -> bool {
+    let name = program.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    base.eq_ignore_ascii_case("Tuanjie.exe") || base.eq_ignore_ascii_case("Tuanjie")
+}
+
 /// What's on this computer: engines that can build, and the vendor apps that get them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
@@ -600,7 +618,9 @@ pub fn inventory(p: &Places) -> Inventory {
     if let Some(cargo) = p.use_path.then(|| craft_anything_platform::which("cargo")).flatten() {
         engines.push(Installed { builder: Builder::Rust, version: String::new(), program: cargo });
     }
-    engines.sort_by(|a, b| (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| version_key(&b.version).cmp(&version_key(&a.version))));
+    engines.sort_by(|a, b| {
+        (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| version_key(&b.version).cmp(&version_key(&a.version))).then_with(|| a.program.cmp(&b.program))
+    });
     engines.dedup_by(|a, b| a.program == b.program);
     let cpp_tools = cpp_tools(p, engines.iter().find(|i| i.builder == Builder::Unreal));
     let first = |paths: Vec<PathBuf>| paths.into_iter().find(|x| x.exists());
@@ -630,11 +650,11 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn unity_editors(p: &Places) -> Vec<Installed> {
-    let mut roots: Vec<PathBuf> = p.program_files.iter().map(|pf| pf.join("Unity/Hub/Editor")).collect();
+    let mut roots: Vec<PathBuf> = p.program_files.iter().flat_map(|pf| [pf.join("Unity/Hub/Editor"), pf.join("Tuanjie/Hub/Editor")]).collect();
     roots.extend(p.applications.iter().map(|a| a.join("Unity/Hub/Editor")));
     roots.extend(p.home.iter().map(|h| h.join("Unity/Hub/Editor")));
-    // Unity Hub's own folder: under %APPDATA% on Windows, under the home folder elsewhere.
-    let hub = (p.app_data.iter().map(|a| a.join("UnityHub")))
+    // Unity Hub and Tuanjie Hub folders: under %APPDATA% on Windows, under the home folder elsewhere.
+    let hub = (p.app_data.iter().flat_map(|a| [a.join("UnityHub"), a.join("TuanjieHub")]))
         .chain(p.home.iter().flat_map(|h| [h.join("Library/Application Support/UnityHub"), h.join(".config/UnityHub")]));
     let mut found = Vec::new();
     for hub in hub {
@@ -656,7 +676,7 @@ fn unity_editors(p: &Places) -> Vec<Installed> {
             }
         }
     }
-    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity"];
+    let exes = ["Editor/Unity.exe", "Editor/Tuanjie.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity"];
     found.extend(roots.iter().flat_map(|r| subdirs(r)).filter_map(|dir| {
         let program = exes.iter().map(|e| dir.join(e)).find(|e| e.is_file())?;
         let version = dir.file_name()?.to_string_lossy().into_owned();
@@ -1279,6 +1299,39 @@ mod tests {
         touch(d.path(), "roaming/UnityHub/editors-v2.json", b"{\"data\": [");
         touch(d.path(), "roaming/UnityHub/editors.json", b"[[[[[[{\"version\": 1, \"location\": {}}]]]]]]");
         assert!(inventory(&p).engines.is_empty(), "a list that can't be read finds nothing");
+    }
+
+    #[test]
+    fn finds_tuanjie_only_windows_installation() {
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("pf");
+        let exe = pf.join("Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe");
+        touch(&pf, "Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe", b"");
+        let p = Places { program_files: vec![pf], store: d.path().join("store"), ..Default::default() };
+        let inv = inventory(&p);
+        assert!(inv.ready(Builder::Unity), "a Tuanjie-only install satisfies Unity rebuilds");
+        let best = inv.best(Builder::Unity).unwrap();
+        assert_eq!(best.version, "2022.3.62t18");
+        assert_eq!(best.program, exe);
+        assert_eq!(best.name(), "Tuanjie Editor");
+        assert_eq!(best.label(), "Tuanjie Editor 2022.3.62t18");
+
+        // Tuanjie Hub's own install location and Locate list are read too and deduplicated with the default folder.
+        let custom = d.path().join("custom");
+        touch(&custom, "2022.3.65t1/Editor/Tuanjie.exe", b"");
+        let located = d.path().join("manual/Editor/Tuanjie.exe");
+        touch(d.path(), "manual/Editor/Tuanjie.exe", b"");
+        let roaming = d.path().join("roaming");
+        touch(&roaming, "TuanjieHub/secondaryInstallPath.json", serde_json::to_string(&custom).unwrap().as_bytes());
+        let editors = serde_json::json!({"schema_version": "v2", "data": [
+            {"version": "2022.3.62t18", "location": [exe.to_string_lossy()], "manual": false},
+            {"version": "2022.3.50t1", "location": [located.to_string_lossy()], "manual": true},
+        ]});
+        touch(&roaming, "TuanjieHub/editors-v2.json", editors.to_string().as_bytes());
+        let with_hub = Places { app_data: Some(roaming), ..p };
+        let found = inventory(&with_hub);
+        let labels: Vec<String> = found.engines.iter().filter(|i| i.builder == Builder::Unity).map(Installed::label).collect();
+        assert_eq!(labels, ["Tuanjie Editor 2022.3.65t1", "Tuanjie Editor 2022.3.62t18", "Tuanjie Editor 2022.3.50t1"]);
     }
 
     #[test]

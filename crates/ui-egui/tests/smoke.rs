@@ -361,6 +361,35 @@ fn a_game_is_built_with_its_engine_and_a_missing_engine_is_got_first() {
     assert!(h.state().projects.iter().all(|p| p.manifest.request != "Recreate this game"), "nothing started yet");
 }
 
+#[test]
+fn tuanjie_editor_satisfies_unity_and_shows_its_own_name_and_version() {
+    use craft_anything_engine::workspace::TargetRef;
+    use craft_anything_engines::game::{Builder, Found, Installed, Inventory, Made};
+    let d = tempfile::tempdir().unwrap();
+    let game = d.path().join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_projects(&mut a);
+        a.state.make.target = TargetRef::Local { path: game };
+        a.state.make.game = true;
+        a.state.make.request = "Recreate this game".into();
+        a.state.make.found = Some(Found { engine: Made::Unity, version: Some("2022.3.62f1".into()), clue: "unityplayer.dll".into(), note: None });
+        a.game_engines = Some(Inventory {
+            engines: vec![Installed {
+                builder: Builder::Unity,
+                version: "2022.3.62t18".into(),
+                program: r"C:\Program Files\Tuanjie\Hub\Editor\2022.3.62t18\Editor\Tuanjie.exe".into(),
+            }],
+            ..Default::default()
+        });
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Ready: Tuanjie Editor 2022.3.62t18 is on this computer.");
+    assert!(h.query_by_label("Get Unity").is_none());
+}
+
 /// Whether the fal.ai key is set up, as the app keeps it.
 fn fal_key(stored: bool) -> std::collections::BTreeMap<String, bool> {
     [(craft_anything_engines::assets::fal::ID.to_string(), stored)].into()

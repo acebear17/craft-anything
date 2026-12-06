@@ -805,8 +805,7 @@ fn status_line(app: &mut CraftApp, ui: &mut Ui, b: Builder, offer: bool) {
         }
         Some(inv) if inv.ready(b) => {
             icons::show(ui, "check", theme::icon::MD, t.success);
-            let v = inv.best(b).map(|i| i.version.clone()).unwrap_or_default();
-            let what = if v.is_empty() { b.name().to_string() } else { format!("{} {v}", b.name()) };
+            let what = inv.best(b).map(game::Installed::label).unwrap_or_else(|| b.name().to_string());
             ui.label(RichText::new(trf("Ready: {what} is on this computer.", &[("what", &what)])).color(t.text_dim).size(theme::SMALL));
         }
         Some(inv) => {
@@ -931,7 +930,8 @@ pub fn modal(app: &mut CraftApp, ui: &mut Ui, b: Builder, close: &mut bool) {
         ui.painter().rect_filled(rect, t.radius, t.accent_soft);
         icons::paint(ui, rect, if ready { "check" } else { "download" }, theme::icon::XL, t.accent_ink);
         ui.vertical(|ui| {
-            let title = if ready { trf("{name} is ready", &[("name", b.name())]) } else { trf("Get {name}", &[("name", b.name())]) };
+            let ready_name = inv.best(b).map_or(b.name(), game::Installed::name);
+            let title = if ready { trf("{name} is ready", &[("name", ready_name)]) } else { trf("Get {name}", &[("name", b.name())]) };
             ui.label(theme::heading(title, theme::SECTION));
             ui.label(RichText::new(tr(b.needs())).color(t.text_dim));
         });
