@@ -515,13 +515,13 @@ The advice on a lost device named `CRAFT_ANYTHING_RENDERER`, which only Windows 
 advice names only settings the platform actually reads. Not run on the reporter's Mac.
 
 **Indirect-call validation compute shaders failing on older Intel Macs.** `egui-wgpu` uses
-`wgpu::InstanceFlags::from_build_config()`, which turns on `VALIDATION_INDIRECT_CALL` in release
-builds too. `wgpu-core` then compiles internal indirect-validation compute pipelines during device
-creation; on older macOS Intel GPUs the Metal compiler aborts with `Compiler encountered an
-internal error`, losing the device before the window opens (#2752). Since `egui-wgpu` only draws
-indexed triangles and never issues indirect draws or dispatches, `apps/craft-anything/src/main.rs`
-strips `VALIDATION_INDIRECT_CALL` before `.with_env()` (`WGPU_VALIDATION_INDIRECT_CALL=1` still
-opts back in).
+`wgpu::InstanceFlags::from_build_config()`, which turns on `VALIDATION_INDIRECT_CALL` even in
+release builds. `wgpu-core` then compiles internal indirect-validation compute pipelines at device
+creation; on older Intel Macs the Metal compiler aborts with `Compiler encountered an internal
+error` and loses the device before the window opens (#2752). Turn off wgpu features the app never
+uses rather than paying for them at device creation (`egui-wgpu` only draws indexed triangles), and
+apply `.with_env()` afterwards so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in. Not run on
+the reporter's Mac.
 
 **A Mac app that couldn't find Claude Code, and offered a GitHub key instead.** An app opened from
 the Dock gets the system's short `PATH`, not the shell's, so `claude` in `~/.local/bin` wasn't

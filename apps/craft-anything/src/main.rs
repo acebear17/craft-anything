@@ -204,12 +204,7 @@ fn main() -> eframe::Result {
     let persistence_path = craft_nightly::current_root().map(|root| root.join("app.ron"));
     let mut options = eframe::NativeOptions { viewport, persistence_path, ..Default::default() };
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        // egui-wgpu only draws indexed triangles (no indirect draws or dispatches), so wgpu's
-        // indirect-call validation compute shaders are unused. On older macOS Intel GPUs those
-        // shaders fail Metal compilation with `Compiler encountered an internal error` at device
-        // creation and lose the device before the window opens (#2752). Drop the flag from the
-        // default set, then apply `WGPU_*` environment overrides so
-        // `WGPU_VALIDATION_INDIRECT_CALL=1` still turns it back on.
+        // Drop unused indirect-call validation before `WGPU_*` overrides (see `instance_flags`).
         setup.instance_descriptor.flags = instance_flags(eframe::wgpu::InstanceFlags::from_build_config()).with_env();
         // egui-wgpu asks every GPU for textures of 8192 px at most, and the window's surface can't
         // be larger, so on a display wider than that (5120 points at 2x) the app aborted before
@@ -315,7 +310,8 @@ fn main() -> eframe::Result {
 /// The wgpu instance flags before `WGPU_*` environment overrides. Drops
 /// `VALIDATION_INDIRECT_CALL` because egui-wgpu never issues indirect draws or dispatches, while
 /// compiling wgpu's indirect-validation compute pipelines fails on older Intel Metal compilers
-/// and loses the device before the window opens (#2752).
+/// and loses the device before the window opens (#2752). Callers apply `.with_env()` afterwards
+/// so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in.
 fn instance_flags(base: eframe::wgpu::InstanceFlags) -> eframe::wgpu::InstanceFlags {
     base.difference(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL)
 }
