@@ -7,6 +7,7 @@
 
 use super::{AssetProvider, AssetRequest, Generated, Shape, fal};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::retry;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -30,6 +31,10 @@ const MAX_IMAGE: u64 = 100 << 20;
 /// How long a picture may take, from the post to the last byte.
 const DEADLINE: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_secs(1);
+/// Calls made for one read-only ComfyUI request while a signal keeps interrupting them.
+const TRIES: u32 = 3;
+/// How long opening a connection to ComfyUI may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A ComfyUI server, as an [`AssetProvider`].
 pub struct ComfyUi {
@@ -91,8 +96,17 @@ fn no_checkpoint() -> ToolError {
 impl ComfyUi {
     fn queue(&self, base: &str, graph: &Value) -> Result<String, ToolError> {
         let body = json!({"prompt": graph, "client_id": "craft-anything"});
-        let (status, text) =
-            send(agent(Duration::from_secs(60)).post(&format!("{base}/prompt")).header("Content-Type", "application/json").send(body.to_string()), base)?;
+        // POST /prompt queues a generation job, so an interrupted call is not repeated:
+        // it may already have reached ComfyUI.
+        let resp = agent()
+            .post(&format!("{base}/prompt"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| call_error(base, e, true))?;
+        let (status, text) = read_text(resp)?;
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status == 400 || (200..300).contains(&status) && v.get("prompt_id").is_none() {
             return Err(refused(&v, &self.checkpoint));
@@ -107,7 +121,7 @@ impl ComfyUi {
     fn wait_for(&self, base: &str, id: &str, started: Instant) -> Result<Image, ToolError> {
         let url = format!("{base}/history/{}", encode(id));
         loop {
-            let (status, text) = send(agent(Duration::from_secs(30)).get(&url).call(), base)?;
+            let (status, text) = read_text(get(base, &url, Duration::from_secs(30))?)?;
             if !(200..300).contains(&status) {
                 return Err(http_error(base, status, &text));
             }
@@ -134,7 +148,7 @@ impl ComfyUi {
 
     fn view(&self, base: &str, image: &Image) -> Result<Vec<u8>, ToolError> {
         let url = format!("{base}/view?filename={}&subfolder={}&type={}", encode(&image.filename), encode(&image.subfolder), encode(&image.kind));
-        let resp = agent(Duration::from_secs(120)).get(&url).call().map_err(|e| unreachable_server(base, &e.to_string()))?;
+        let resp = get(base, &url, Duration::from_secs(120))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(http_error(base, status, ""));
@@ -209,7 +223,7 @@ fn device_name(raw: &str) -> String {
 }
 
 fn get_json(base: &str, path: &str) -> Result<Value, ToolError> {
-    let (status, text) = send(agent(Duration::from_secs(20)).get(&format!("{base}{path}")).call(), base)?;
+    let (status, text) = read_text(get(base, &format!("{base}{path}"), Duration::from_secs(20))?)?;
     if !(200..300).contains(&status) {
         return Err(http_error(base, status, &text));
     }
@@ -449,27 +463,61 @@ fn http_error(base: &str, status: u16, text: &str) -> ToolError {
         .with_remediation("Check that the address is a ComfyUI server (not another program on that port).")
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
+fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         // Never follow a redirect: every request stays on the address the person gave.
         .max_redirects(0)
         .user_agent("CraftAnything")
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(timeout))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
         .build()
         .new_agent()
 }
 
-/// A finished request's status and capped text, or the plain reason it couldn't be made.
-fn send(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, base: &str) -> Result<(u16, String), ToolError> {
-    let resp = result.map_err(|e| unreachable_server(base, &e.to_string()))?;
+/// Send a read-only GET within `timeout`, calling again up to [`TRIES`] times if a signal on
+/// this computer interrupts the call.
+fn get(base: &str, url: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, ToolError> {
+    let agent = agent();
+    let deadline = Instant::now() + timeout;
+    get_within(base, deadline, |left| agent.get(url).config().timeout_connect(Some(CONNECT_TIMEOUT.min(left))).timeout_global(Some(left)).build().call())
+}
+
+/// The retry loop [`get`] uses, with the call separate so a test can cut it short.
+fn get_within<T>(base: &str, deadline: Instant, call: impl FnMut(Duration) -> Result<T, ureq::Error>) -> Result<T, ToolError> {
+    retry::when_interrupted(TRIES, deadline, call, is_interrupted).map_err(|e| call_error(base, e, false))
+}
+
+/// Whether a call failed only because a signal on this computer interrupted it (EINTR),
+/// which says nothing about the server.
+fn is_interrupted(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(io) if retry::interrupted(io))
+}
+
+/// A request that got no answer, and what the person can do about it.
+fn call_error(base: &str, e: ureq::Error, may_have_queued: bool) -> ToolError {
+    if is_interrupted(&e) {
+        let remediation = if may_have_queued {
+            "A signal on this computer cut the call short, not ComfyUI: the picture job may already be queued on the server, so check ComfyUI before trying again."
+        } else {
+            "A signal on this computer kept cutting the request short, not ComfyUI. Try again: reading is safe to repeat."
+        };
+        let mut err = ToolError::new(ErrorCode::ProgramFailed, format!("The call to ComfyUI at {base} was interrupted before it answered: {e}"))
+            .with_remediation(remediation);
+        err.retryable = !may_have_queued;
+        return err;
+    }
+    unreachable_server(base, &e.to_string())
+}
+
+/// A finished response's status and capped text.
+fn read_text(resp: ureq::http::Response<ureq::Body>) -> Result<(u16, String), ToolError> {
     let status = resp.status().as_u16();
     let bytes = read_capped(resp.into_body().into_reader(), MAX_JSON)?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Everything up to `cap` bytes; more is an error, never an unbounded read.
+/// `read_to_end` itself reads again after an interrupted read.
 fn read_capped(reader: impl Read, cap: u64) -> Result<Vec<u8>, ToolError> {
     let mut bytes = Vec::new();
     reader.take(cap + 1).read_to_end(&mut bytes).map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The answer broke off: {e}")))?;
@@ -497,14 +545,16 @@ mod tests {
     use super::*;
     use crate::assets::Catalogue;
     use craft_anything_platform::sync::Mutex;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
 
     type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
     /// A stand-in ComfyUI: `route(method_and_path, body)` answers `(status, content type, bytes)`.
-    /// Returns its address and every (request line, body) it was sent.
+    /// Returns its address and every (request line, body) it was sent. A connection dropped
+    /// part-way (as an interrupted first call leaves behind) is skipped instead of stopping the
+    /// stand-in.
     fn serve(route: impl Fn(&str, &str) -> (u16, &'static str, Vec<u8>) + Send + 'static) -> (String, Seen) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -513,24 +563,39 @@ mod tests {
         std::thread::spawn(move || {
             for stream in l.incoming().flatten() {
                 let mut stream = stream;
-                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let Ok(reader_stream) = stream.try_clone() else {
+                    continue;
+                };
+                let mut r = BufReader::new(reader_stream);
                 let mut request_line = String::new();
                 if r.read_line(&mut request_line).unwrap_or(0) == 0 {
                     continue;
                 }
                 let mut len = 0usize;
+                let mut headers_done = false;
                 loop {
                     let mut line = String::new();
-                    r.read_line(&mut line).unwrap();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
+                        let Ok(parsed) = v.trim().parse() else {
+                            break;
+                        };
+                        len = parsed;
                     }
                     if line == "\r\n" {
+                        headers_done = true;
                         break;
                     }
                 }
+                if !headers_done {
+                    continue;
+                }
                 let mut body = vec![0; len];
-                r.read_exact(&mut body).unwrap();
+                if r.read_exact(&mut body).is_err() {
+                    continue;
+                }
                 let body = String::from_utf8_lossy(&body).into_owned();
                 let line = request_line.trim().trim_end_matches(" HTTP/1.1").to_string();
                 let (status, kind, out) = route(&line, &body);
@@ -806,6 +871,79 @@ mod tests {
         assert!(!ComfyUi::new("", "", None).needs_key());
         assert_eq!(device_name("cpu"), "cpu");
         assert_eq!(device_name("cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync"), "NVIDIA GeForce RTX 3060");
+    }
+
+    #[test]
+    fn interrupted_get_calls_again_and_exhausted_says_interrupted() {
+        let base = "http://127.0.0.1:8188";
+        let eintr = || ureq::Error::Io(std::io::Error::from(ErrorKind::Interrupted));
+
+        let mut made = 0;
+        let ok = get_within(base, Instant::now() + Duration::from_secs(10), |_| {
+            made += 1;
+            if made < TRIES { Err(eintr()) } else { Ok("answer") }
+        })
+        .unwrap();
+        assert_eq!((ok, made), ("answer", TRIES));
+
+        let mut exhausted_tries = 0;
+        let err = get_within::<()>(base, Instant::now() + Duration::from_secs(10), |_| {
+            exhausted_tries += 1;
+            Err(eintr())
+        })
+        .unwrap_err();
+        assert_eq!((err.code, err.retryable, exhausted_tries), (ErrorCode::ProgramFailed, true, TRIES), "{err:?}");
+        assert!(err.message.contains("interrupted"), "{err:?}");
+        assert!(!err.remediation.as_deref().unwrap_or_default().contains("8188"), "{err:?}");
+
+        let mut refused_tries = 0;
+        let refused = get_within::<()>(base, Instant::now() + Duration::from_secs(10), |_| {
+            refused_tries += 1;
+            Err(ureq::Error::Io(std::io::Error::from(ErrorKind::ConnectionRefused)))
+        })
+        .unwrap_err();
+        assert_eq!((refused.code, refused_tries), (ErrorCode::EngineMissing, 1), "{refused:?}");
+        assert!(refused.message.starts_with("Couldn't reach ComfyUI at http://127.0.0.1:8188"), "{refused:?}");
+    }
+
+    #[test]
+    fn interrupted_post_says_interrupted_without_blaming_the_server() {
+        let base = "http://127.0.0.1:8188";
+        let cut = call_error(base, ureq::Error::Io(std::io::Error::from(ErrorKind::Interrupted)), true);
+        assert_eq!((cut.code, cut.retryable), (ErrorCode::ProgramFailed, false), "{cut:?}");
+        assert!(cut.message.contains("interrupted"), "{cut:?}");
+        let remediation = cut.remediation.as_deref().unwrap_or_default();
+        assert!(remediation.contains("already be queued") && !remediation.contains("8188"), "{cut:?}");
+
+        let refused = call_error(base, ureq::Error::Io(std::io::Error::from(ErrorKind::ConnectionRefused)), true);
+        assert_eq!(refused.code, ErrorCode::EngineMissing);
+        assert!(refused.message.starts_with("Couldn't reach ComfyUI at http://127.0.0.1:8188"), "{refused:?}");
+        assert!(refused.remediation.as_deref().unwrap_or_default().contains("8188"), "{refused:?}");
+    }
+
+    #[test]
+    fn stand_in_answers_after_a_dropped_partial_request() {
+        let (base, seen) = serve(|line, _| {
+            if line.starts_with("GET /system_stats") {
+                json_out(json!({"system": {"comfyui_version": "0.3.10"}, "devices": []}))
+            } else if line.starts_with("GET /object_info/CheckpointLoaderSimple") {
+                json_out(json!({"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [["a.ckpt"], {}]}}}}))
+            } else {
+                (404, "text/plain", vec![])
+            }
+        });
+        let addr = base.trim_start_matches("http://");
+        // Drop once mid-headers, then once mid-body, before making a real check.
+        let mut partial_head = TcpStream::connect(addr).unwrap();
+        partial_head.write_all(b"GET /system_stats HTTP/1.1\r\nHost: 127.0.0.1\r\n").unwrap();
+        drop(partial_head);
+        let mut partial_body = TcpStream::connect(addr).unwrap();
+        partial_body.write_all(b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"a\":1").unwrap();
+        drop(partial_body);
+        let status = check(&base).unwrap();
+        assert_eq!(status.version, "0.3.10");
+        assert_eq!(status.checkpoints, ["a.ckpt"]);
+        assert_eq!(seen.lock().unwrap().len(), 2, "incomplete connections must not be routed or recorded");
     }
 
     /// Against a real server: `COMFYUI_URL` and `COMFYUI_CHECKPOINT`. Run with `--ignored`.
